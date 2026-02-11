@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+import sys
+import time
+
+import rclpy
+
+from rclpy.node import Node
+from std_msgs.msg import Float32, String
+
+from PyQt5 import QtCore, QtWidgets
+
+
+def _mk_label(text, bold=False):
+    lbl = QtWidgets.QLabel(text)
+    if bold:
+        f = lbl.font()
+        f.setBold(True)
+        lbl.setFont(f)
+    return lbl
+
+
+class AccDashboard(Node, QtWidgets.QWidget):
+    """
+    2 Tabs:
+      - Manual: set v_set + PID (typed numbers) + Start/Stop + Apply
+      - Status: shows commanded values + telemetry from ESP32 (via ROS2 topics)
+
+    Publish topics:
+      /acc/v_set              Float32
+      /acc/pid/kp             Float32
+      /acc/pid/ki             Float32
+      /acc/pid/kd             Float32
+      /acc/cmd                String ("START" / "STOP")
+
+    Subscribe topics (optional):
+      /acc/telemetry/v        Float32
+      /acc/telemetry/distance Float32
+      /acc/telemetry/state    String
+      /acc/telemetry/brake    Float32
+    """
+
+    def __init__(self):
+        Node.__init__(self, "acc_dashboard")
+        QtWidgets.QWidget.__init__(self)
+
+        # ---------- ROS2 pubs ----------
+        self.pub_vset = self.create_publisher(Float32, "/acc/v_set", 10)
+        self.pub_kp = self.create_publisher(Float32, "/acc/pid/kp", 10)
+        self.pub_ki = self.create_publisher(Float32, "/acc/pid/ki", 10)
+        self.pub_kd = self.create_publisher(Float32, "/acc/pid/kd", 10)
+        self.pub_cmd = self.create_publisher(String, "/acc/cmd", 10)
+
+        # ---------- ROS2 subs (telemetry) ----------
+        self.sub_v = self.create_subscription(Float32, "/acc/telemetry/v", self.cb_v, 10)
+        self.sub_d = self.create_subscription(Float32, "/acc/telemetry/distance", self.cb_d, 10)
+        self.sub_state = self.create_subscription(String, "/acc/telemetry/state", self.cb_state, 10)
+        self.sub_brake = self.create_subscription(Float32, "/acc/telemetry/brake", self.cb_brake, 10)
+
+        # ---------- Internal state ----------
+        self.last_cmd_vset = 0.0
+        self.last_cmd_kp = 0.0
+        self.last_cmd_ki = 0.0
+        self.last_cmd_kd = 0.0
+        self.last_cmd_text = "STOP"
+        self.last_cmd_time = None
+
+        self.tel_v = None
+        self.tel_d = None
+        self.tel_state = None
+        self.tel_brake = None
+        self.tel_last_time = None
+
+        # ---------- Qt + ROS spin integration ----------
+        self.qt_timer = QtCore.QTimer(self)
+        self.qt_timer.timeout.connect(lambda: rclpy.spin_once(self, timeout_sec=0.0))
+        self.qt_timer.start(10)  # 100 Hz UI loop
+
+        # ---------- Window ----------
+        self.setWindowTitle("ACC Dashboard (Manual + Status)")
+        self.setMinimumWidth(560)
+
+        # ---------- Tabs ----------
+        tabs = QtWidgets.QTabWidget()
+        tabs.addTab(self._build_tab_manual(), "Manual")
+        tabs.addTab(self._build_tab_status(), "Status")
+
+        main = QtWidgets.QVBoxLayout()
+        main.addWidget(tabs)
+        self.setLayout(main)
+
+        # Periodic UI refresh for status fields
+        self.ui_timer = QtCore.QTimer(self)
+        self.ui_timer.timeout.connect(self.refresh_status_ui)
+        self.ui_timer.start(100)  # 10 Hz refresh
+
+    # =========================
+    # UI BUILDERS
+    # =========================
+    def _build_tab_manual(self):
+        w = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout()
+
+        # Title
+        title = _mk_label("Manual Command Input", bold=True)
+        f = title.font()
+        f.setPointSize(14)
+        title.setFont(f)
+        title.setAlignment(QtCore.Qt.AlignCenter)
+        layout.addWidget(title)
+
+        # ---- Speed setpoint group ----
+        grp_speed = QtWidgets.QGroupBox("Speed Setpoint (m/s)")
+        g1 = QtWidgets.QGridLayout()
+
+        self.in_vset = QtWidgets.QLineEdit("0.00")
+        self.in_vset.setMaximumWidth(140)
+        self.in_vset.setPlaceholderText("e.g. 1.25")
+
+        g1.addWidget(_mk_label("v_set (m/s):"), 0, 0)
+        g1.addWidget(self.in_vset, 0, 1)
+        g1.addWidget(_mk_label("Tip: keep within your safe range"), 1, 0, 1, 2)
+
+        grp_speed.setLayout(g1)
+        layout.addWidget(grp_speed)
+
+        # ---- PID group ----
+        grp_pid = QtWidgets.QGroupBox("PID Gains (type numbers, then Apply PID)")
+        g2 = QtWidgets.QGridLayout()
+
+        self.in_kp = QtWidgets.QLineEdit("0.00")
+        self.in_ki = QtWidgets.QLineEdit("0.00")
+        self.in_kd = QtWidgets.QLineEdit("0.00")
+        for e in (self.in_kp, self.in_ki, self.in_kd):
+            e.setMaximumWidth(140)
+            e.setPlaceholderText("e.g. 0.35")
+
+        g2.addWidget(_mk_label("Kp:"), 0, 0); g2.addWidget(self.in_kp, 0, 1)
+        g2.addWidget(_mk_label("Ki:"), 1, 0); g2.addWidget(self.in_ki, 1, 1)
+        g2.addWidget(_mk_label("Kd:"), 2, 0); g2.addWidget(self.in_kd, 2, 1)
+
+        self.btn_apply_pid = QtWidgets.QPushButton("Apply PID")
+        self.btn_apply_pid.clicked.connect(self.on_apply_pid)
+        self.btn_apply_pid.setStyleSheet("font-weight: bold;")
+        g2.addWidget(self.btn_apply_pid, 3, 0, 1, 2)
+
+        grp_pid.setLayout(g2)
+        layout.addWidget(grp_pid)
+
+        # ---- Control buttons ----
+        grp_ctrl = QtWidgets.QGroupBox("Control")
+        g3 = QtWidgets.QHBoxLayout()
+
+        self.btn_apply_v = QtWidgets.QPushButton("Apply Speed")
+        self.btn_apply_v.clicked.connect(self.on_apply_speed)
+
+        self.btn_start = QtWidgets.QPushButton("START")
+        self.btn_start.setStyleSheet("font-weight: bold;")
+        self.btn_start.clicked.connect(self.on_start)
+
+        self.btn_stop = QtWidgets.QPushButton("STOP (Emergency)")
+        self.btn_stop.setMinimumHeight(40)
+        self.btn_stop.setStyleSheet("font-weight: bold; background-color: red; color: white;")
+        self.btn_stop.clicked.connect(self.on_stop)
+
+        g3.addWidget(self.btn_apply_v)
+        g3.addWidget(self.btn_start)
+        g3.addWidget(self.btn_stop)
+        grp_ctrl.setLayout(g3)
+        layout.addWidget(grp_ctrl)
+
+        # ---- Manual status line ----
+        self.lbl_manual_status = QtWidgets.QLabel("Ready.")
+        self.lbl_manual_status.setAlignment(QtCore.Qt.AlignCenter)
+        layout.addWidget(self.lbl_manual_status)
+
+        layout.addStretch(1)
+        w.setLayout(layout)
+        return w
+
+    def _build_tab_status(self):
+        w = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout()
+
+        title = _mk_label("System Status Monitor", bold=True)
+        f = title.font()
+        f.setPointSize(14)
+        title.setFont(f)
+        title.setAlignment(QtCore.Qt.AlignCenter)
+        layout.addWidget(title)
+
+        # ---- Commanded values box ----
+        grp_cmd = QtWidgets.QGroupBox("Last Commanded Values (from this GUI)")
+        g1 = QtWidgets.QGridLayout()
+
+        self.out_cmd_state = _mk_label("CMD: STOP", bold=True)
+        self.out_cmd_time = _mk_label("Time: -")
+        self.out_cmd_vset = _mk_label("v_set: 0.00 m/s")
+        self.out_cmd_pid = _mk_label("PID: Kp=0.00 Ki=0.00 Kd=0.00")
+
+        g1.addWidget(self.out_cmd_state, 0, 0, 1, 2)
+        g1.addWidget(self.out_cmd_time, 1, 0, 1, 2)
+        g1.addWidget(self.out_cmd_vset, 2, 0, 1, 2)
+        g1.addWidget(self.out_cmd_pid, 3, 0, 1, 2)
+
+        grp_cmd.setLayout(g1)
+        layout.addWidget(grp_cmd)
+
+        # ---- Telemetry box ----
+        grp_tel = QtWidgets.QGroupBox("Telemetry (from ESP32 via bridge)")
+        g2 = QtWidgets.QGridLayout()
+
+        self.out_tel_time = _mk_label("Last update: -")
+        self.out_tel_v = _mk_label("v_actual: -")
+        self.out_tel_d = _mk_label("distance: -")
+        self.out_tel_state = _mk_label("state: -")
+        self.out_tel_brake = _mk_label("brake: -")
+
+        g2.addWidget(self.out_tel_time, 0, 0, 1, 2)
+        g2.addWidget(self.out_tel_v, 1, 0, 1, 2)
+        g2.addWidget(self.out_tel_d, 2, 0, 1, 2)
+        g2.addWidget(self.out_tel_state, 3, 0, 1, 2)
+        g2.addWidget(self.out_tel_brake, 4, 0, 1, 2)
+
+        grp_tel.setLayout(g2)
+        layout.addWidget(grp_tel)
+
+        # ---- Hint line ----
+        hint = QtWidgets.QLabel("Note: Telemetry fields update when the bridge publishes ROS2 topics.")
+        hint.setAlignment(QtCore.Qt.AlignCenter)
+        layout.addWidget(hint)
+
+        layout.addStretch(1)
+        w.setLayout(layout)
+        return w
+
+    # =========================
+    # Button handlers
+    # =========================
+    def on_apply_speed(self):
+        v = self._parse_float(self.in_vset.text(), "v_set")
+        if v is None:
+            return
+        # (Optional) clamp for safety - adjust to your system later
+        if v < 0.0:
+            v = 0.0
+        self.last_cmd_vset = v
+        self._pub_float(self.pub_vset, v)
+        self._mark_cmd("APPLY_SPEED")
+        self.lbl_manual_status.setText(f"Applied speed: v_set={v:.2f} m/s")
+
+    def on_apply_pid(self):
+        kp = self._parse_float(self.in_kp.text(), "Kp")
+        ki = self._parse_float(self.in_ki.text(), "Ki")
+        kd = self._parse_float(self.in_kd.text(), "Kd")
+        if kp is None or ki is None or kd is None:
+            return
+        self.last_cmd_kp, self.last_cmd_ki, self.last_cmd_kd = kp, ki, kd
+        self._pub_float(self.pub_kp, kp)
+        self._pub_float(self.pub_ki, ki)
+        self._pub_float(self.pub_kd, kd)
+        self._mark_cmd("APPLY_PID")
+        self.lbl_manual_status.setText(f"Applied PID: Kp={kp:.2f} Ki={ki:.2f} Kd={kd:.2f}")
+
+    def on_start(self):
+        self._pub_cmd("START")
+        self._mark_cmd("START")
+        self.lbl_manual_status.setText("START sent.")
+
+    def on_stop(self):
+        # Emergency stop behavior: send STOP + setpoint 0
+        self._pub_cmd("STOP")
+        self._pub_float(self.pub_vset, 0.0)
+        self.last_cmd_vset = 0.0
+        self._mark_cmd("STOP")
+        self.lbl_manual_status.setText("STOP sent + v_set=0.00")
+
+    # =========================
+    # Telemetry callbacks
+    # =========================
+    def cb_v(self, msg: Float32):
+        self.tel_v = float(msg.data)
+        self.tel_last_time = time.time()
+
+    def cb_d(self, msg: Float32):
+        self.tel_d = float(msg.data)
+        self.tel_last_time = time.time()
+
+    def cb_state(self, msg: String):
+        self.tel_state = msg.data
+        self.tel_last_time = time.time()
+
+    def cb_brake(self, msg: Float32):
+        self.tel_brake = float(msg.data)
+        self.tel_last_time = time.time()
+
+    # =========================
+    # Helpers
+    # =========================
+    def _parse_float(self, s: str, field_name: str):
+        try:
+            return float(s.strip())
+        except Exception:
+            self.lbl_manual_status.setText(f"Invalid {field_name}. Example: 1.25")
+            return None
+
+    def _pub_float(self, pub, val: float):
+        m = Float32()
+        m.data = float(val)
+        pub.publish(m)
+
+    def _pub_cmd(self, cmd: str):
+        m = String()
+        m.data = cmd
+        self.pub_cmd.publish(m)
+
+    def _mark_cmd(self, cmd_text: str):
+        self.last_cmd_text = cmd_text
+        self.last_cmd_time = time.time()
+
+    def refresh_status_ui(self):
+        # Commanded section
+        self.out_cmd_state.setText(f"CMD: {self.last_cmd_text}")
+        if self.last_cmd_time is None:
+            self.out_cmd_time.setText("Time: -")
+        else:
+            self.out_cmd_time.setText(f"Time: {time.strftime('%H:%M:%S', time.localtime(self.last_cmd_time))}")
+        self.out_cmd_vset.setText(f"v_set: {self.last_cmd_vset:.2f} m/s")
+        self.out_cmd_pid.setText(
+            f"PID: Kp={self.last_cmd_kp:.2f} Ki={self.last_cmd_ki:.2f} Kd={self.last_cmd_kd:.2f}"
+        )
+
+        # Telemetry section
+        if self.tel_last_time is None:
+            self.out_tel_time.setText("Last update: -")
+        else:
+            age = time.time() - self.tel_last_time
+            self.out_tel_time.setText(
+                f"Last update: {time.strftime('%H:%M:%S', time.localtime(self.tel_last_time))} (age {age:.2f}s)"
+            )
+
+        self.out_tel_v.setText("v_actual: -" if self.tel_v is None else f"v_actual: {self.tel_v:.2f} m/s")
+        self.out_tel_d.setText("distance: -" if self.tel_d is None else f"distance: {self.tel_d:.2f} m")
+        self.out_tel_state.setText("state: -" if self.tel_state is None else f"state: {self.tel_state}")
+        self.out_tel_brake.setText("brake: -" if self.tel_brake is None else f"brake: {self.tel_brake:.2f}")
+
+
+def main():
+    rclpy.init()
+    app = QtWidgets.QApplication(sys.argv)
+    gui = AccDashboard()
+    gui.show()
+    try:
+        sys.exit(app.exec_())
+    finally:
+        gui.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
+
